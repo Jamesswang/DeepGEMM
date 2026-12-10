@@ -243,7 +243,12 @@ public:
                   accumulators(make_coord(_, mma_m, mma_n), warp_iter_m, warp_iter_n).data());
               constexpr int act_offset = warp_iter_m * act_layout_stride_warp_iter_m + mma_m * act_layout_stride_mma_m
                                        + warp_iter_n * act_layout_stride_warp_iter_n + mma_n * act_layout_stride_mma_n;
-              visit(warp_iter_n, mma_n, *input, smem_act_tensor_ptr_per_lane[act_offset]);
+              // Match the BF16 GEMM output consumed by the unfused activation.
+              FragmentAccumulator rounded = *input;
+              CUTLASS_PRAGMA_UNROLL
+              for (int i = 0; i < FragmentAccumulator::kElements; ++i)
+                rounded[i] = float(cutlass::bfloat16_t(rounded[i]));
+              visit(warp_iter_n, mma_n, rounded, smem_act_tensor_ptr_per_lane[act_offset]);
             });
           });
         };

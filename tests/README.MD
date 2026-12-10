@@ -87,6 +87,13 @@ See [810E check-in cases](checkin/checkin_810e.list),
 [M890 check-in cases](checkin/checkin_890p.list), and the
 [sparse API guide](../docs/api/indexer.md#sparse-indexer) for layouts and constraints.
 
+## Fused FP4 BF16 boundary
+
+The fused activation/quantization epilogue preserves the BF16 GEMM-output
+rounding boundary. Run `python -m pytest -q tests/test_fp4_fused_bf16_boundary.py`
+on M890 to compare its packed values and scales with the unfused path, including
+graph replay. See [the numerical contract](../docs/api/fp4_fused_bf16.md).
+
 ## Test fp8
 python ./test_fp8_core.py
 
