@@ -347,6 +347,7 @@ public:
         int num_stages;
         std::string epilogue_type;
         bool apply_swiglu_limit;
+        bool preserve_bf16_boundary;
         std::string kernel_name;
     };
 
@@ -385,7 +386,7 @@ __global__ void {}(const Fp4QuantGemmArgs args) {{
         kGemmType, SHAPE_N, SHAPE_K, NUM_GROUPS,
         BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N,
         BLOCK_SIZE, STAGES, MockMainloopFp4,
-        EpilogueType::{}, {}>(args);
+        EpilogueType::{}, {}, {}>(args);
 }}
 
 }}  // namespace deep_gemm
@@ -402,7 +403,8 @@ __global__ void {}(const Fp4QuantGemmArgs args) {{
             args.launch_info.num_stages,
             args.launch_info.kernel_name,
             args.launch_info.epilogue_type,
-            args.launch_info.apply_swiglu_limit);
+            args.launch_info.apply_swiglu_limit,
+            args.launch_info.preserve_bf16_boundary);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -529,7 +531,8 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     const FusedCommonConfigTuple& configs,
     const torch::Tensor& out_scale,
     float swiglu_limit,
-    std::string activation_type = "silu_and_mul")
+    std::string activation_type,
+    bool preserve_bf16_boundary)
 {
     const auto& [num_token, k] = get_shape<2>(lhs);
     const auto& [num_groups, n, k_] = get_shape<3>(rhs);
@@ -570,7 +573,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
         .launch_info = {static_cast<int>(n), static_cast<int>(k), static_cast<int>(num_groups),
                         block_m, block_n, block_k, warp_m, warp_n, block_size, num_stages,
                         EpilogueTypeS[static_cast<int>(kEpilogueType)],
-                        apply_swiglu_limit, kernel_name},
+                        apply_swiglu_limit, preserve_bf16_boundary, kernel_name},
         .launch_args = {grid, dim3(block_size), smem_size},
         .kernel_params = kernel_params
     };

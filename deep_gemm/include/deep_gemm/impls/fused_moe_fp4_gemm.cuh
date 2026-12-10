@@ -96,7 +96,7 @@ public:
 // activation-tile shared-memory size off this trait; the `Default` specialization below keeps the
 // unfused kernel free of any epilogue instantiation.
 template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t SHAPE_N,
-          EpilogueType kEpilogueType, bool kApplySwigluLimit>
+          EpilogueType kEpilogueType, bool kApplySwigluLimit, bool kPreserveBf16Boundary>
 struct Fp4FusedMoeEpilogue {
   using OutputOp = cutlass::epilogue::thread::LinearCombination<
       typename EpilogueTraits<EpilogueType::SiluAndMulPostQuantFp4>::ElementD, 2, float, float,
@@ -105,14 +105,20 @@ struct Fp4FusedMoeEpilogue {
       cutlass::detail::TagToStrideC_t<cutlass::layout::RowMajor>,
       cutlass::detail::TagToStrideC_t<cutlass::layout::RowMajor>,
       OutputOp, cutlass::gemm::EpilogueDefault,
-      (SHAPE_N % BLOCK_N == 0), kApplySwigluLimit, kEpilogueType>;
+      (SHAPE_N % BLOCK_N == 0), kApplySwigluLimit, kEpilogueType,
+      GatedActivationOp<kEpilogueType == EpilogueType::SiluAndMulStepPostQuantFp4
+                           ? GatedActivation::SwiGLUStep : GatedActivation::SwiGLU,
+                       kApplySwigluLimit>,
+      kPreserveBf16Boundary>;
 
   static constexpr bool kEnabled = true;
   static constexpr uint32_t kSmemSize = uint32_t(CollectiveEpilogue::get_shared_storage_size(BLOCK_M, BLOCK_N));
 };
 
-template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t SHAPE_N, bool kApplySwigluLimit>
-struct Fp4FusedMoeEpilogue<BLOCK_M, BLOCK_N, SHAPE_N, EpilogueType::Default, kApplySwigluLimit> {
+template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t SHAPE_N,
+          bool kApplySwigluLimit, bool kPreserveBf16Boundary>
+struct Fp4FusedMoeEpilogue<BLOCK_M, BLOCK_N, SHAPE_N, EpilogueType::Default,
+                         kApplySwigluLimit, kPreserveBf16Boundary> {
   using CollectiveEpilogue = void;
 
   static constexpr bool kEnabled = false;
@@ -125,7 +131,7 @@ template <GemmType kGemmType,
           uint32_t WARP_M, uint32_t WARP_N,
           uint32_t BLOCK_SIZE, int kNumStages, typename MockMainloopFp4,
           EpilogueType kEpilogueType = EpilogueType::Default,
-          bool kApplySwigluLimit = false>
+          bool kApplySwigluLimit = false, bool kPreserveBf16Boundary = false>
 __device__ __forceinline__ void
 fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
     static constexpr uint32_t GROUP_K = 32; // view as uint16
@@ -153,7 +159,8 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
     using TileScheduler = FusedGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N, kNumGroups>;
 
     // Fused silu_and_mul + mxfp4 post-quant epilogue; see `Fp4FusedMoeEpilogue`.
-    using FusedEpilogueCfg = Fp4FusedMoeEpilogue<BLOCK_M, BLOCK_N, SHAPE_N, kEpilogueType, kApplySwigluLimit>;
+    using FusedEpilogueCfg = Fp4FusedMoeEpilogue<BLOCK_M, BLOCK_N, SHAPE_N,
+                                             kEpilogueType, kApplySwigluLimit, kPreserveBf16Boundary>;
     using FusedEpilogue = typename FusedEpilogueCfg::CollectiveEpilogue;
 
     static constexpr bool kFuseSiluAndMulPostQuant = FusedEpilogueCfg::kEnabled;

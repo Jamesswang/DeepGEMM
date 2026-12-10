@@ -425,14 +425,12 @@ def silu_and_mul_post_quant_torch(ref_out: torch.Tensor, swiglu_limit: float = 0
       - "silu_and_mul": clamp the gate from above BEFORE silu.
       - "silu_and_mul_step": silu FIRST, then clamp silu(gate) from above (STEP models).
     In both cases the up projection is clamped to [-limit, limit].
-    Fused FP4 epilogues retain the BF16 GEMM-output boundary before activation;
-    the activation itself is evaluated in FP32, as in the standalone kernel.
     """
     from test_fp4_core import quantize_fp4_torch
 
     d2 = ref_out.shape[-1]
     assert d2 % 2 == 0, f"the last dim must be even, got {d2}"
-    gate, up = ref_out.to(torch.bfloat16).float().split(d2 // 2, dim=-1)
+    gate, up = ref_out.split(d2 // 2, dim=-1)
 
     assert activation_type in ("silu_and_mul", "silu_and_mul_step"), \
         f"unsupported activation_type {activation_type!r}"

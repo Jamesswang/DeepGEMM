@@ -13,10 +13,6 @@ if not os.path.isfile(os.path.join(PPU_HOME, 'bin', 'hgcc')):
 from . import deep_gemm_tuner
 from . import _C
 
-# Fused FP4 epilogues round GEMM accumulators to BF16 before activation and
-# MXFP4 quantization. Consumers can require this numerical contract explicitly.
-FUSED_MOE_BF16_BOUNDARY_ABI = 1
-
 # Configs
 from ._C import (
     use_deterministic_algorithms,

@@ -1364,7 +1364,8 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
                                  FusedCommonConfigTuple configs,
                                  std::optional<torch::Tensor> out_scale = std::nullopt,
                                  std::optional<float> swiglu_limit = std::nullopt,
-                                 std::optional<std::string> activation_type = std::nullopt) {
+                                 std::optional<std::string> activation_type = std::nullopt,
+                                 bool preserve_bf16_boundary = false) {
 
     const auto& lhs = lhs_.first;
     const auto& lhs_scales = lhs_.second;
@@ -1377,6 +1378,8 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
     torch::Tensor out_scale_tensor;
     const bool enable_act_and_quant_fusing =
         out_scale.has_value() && out_scale->defined();
+    TORCH_CHECK(!preserve_bf16_boundary || enable_act_and_quant_fusing,
+        "preserve_bf16_boundary requires activation/quantization fusion (out_scale).");
     const float swiglu_limit_value = swiglu_limit.value_or(0.0f);
 
     DG_HOST_ASSERT(k == k_);
@@ -1447,7 +1450,7 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
     m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
         lhs, lhs_scales, rhs, rhs_scales, out, m_rows, expert_ids_and_cumsum,
         sorted_token_ids, aligned_num_m_blocks, configs, out_scale_tensor,
-        swiglu_limit_value, activation_type.value_or("silu_and_mul"));
+        swiglu_limit_value, activation_type.value_or("silu_and_mul"), preserve_bf16_boundary);
 
     if (enable_act_and_quant_fusing) {
         out_scale_tensor.as_strided_({sfm, sfn}, {1, sfm});
@@ -2211,11 +2214,15 @@ independent of execution. See docs/api/nvfp4_w4a8.md for examples.
           py::arg("aligned_num_m_blocks"), py::arg("configs"));
     // FP4 Fused MoE GEMM
     m.def("m_grouped_fp4_gemm_nt_fused", &m_grouped_fp4_gemm_nt_fused,
+          "Routed FP4 GEMM with optional activation/MXFP4 quantization. "
+          "preserve_bf16_boundary rounds FP32 accumulators to BF16 before activation; "
+          "it defaults to false and requires out_scale. Outputs are written in place.",
           py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_rows"),
           py::arg("expert_ids_and_cumsum"), py::arg("sorted_token_ids"),
           py::arg("aligned_num_m_blocks"), py::arg("configs"),
           py::arg("out_scale") = std::nullopt, py::arg("swiglu_limit") = std::nullopt,
-          py::arg("activation_type") = std::nullopt);
+          py::arg("activation_type") = std::nullopt, py::kw_only(),
+          py::arg("preserve_bf16_boundary") = false);
     // moe_align preprocessing (C++ JIT)
     m.def("moe_align_block_size", &moe_align_block_size,
           "Prepare fused routing metadata and return the matching GEMM config. "

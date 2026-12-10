@@ -89,10 +89,11 @@ See [810E check-in cases](checkin/checkin_810e.list),
 
 ## Fused FP4 BF16 boundary
 
-The fused activation/quantization epilogue preserves the BF16 GEMM-output
-rounding boundary. Run `python -m pytest -q tests/test_fp4_fused_bf16_boundary.py`
-on M890 to compare its packed values and scales with the unfused path, including
-graph replay. See [the numerical contract](../docs/api/fp4_fused_bf16.md).
+The routed fused API optionally preserves the BF16 GEMM-output rounding
+boundary; the default keeps FP32 accumulators. Run
+`python -m pytest -q tests/test_fp4_fused_bf16_boundary.py` on M890 to check both
+modes, the unfused reference, cache isolation and graph replay.
+See [the numerical contract](../docs/api/fp4_fused_bf16.md).
 
 ## Test fp8
 python ./test_fp8_core.py
