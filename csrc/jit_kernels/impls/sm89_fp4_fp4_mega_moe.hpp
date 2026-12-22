@@ -41,6 +41,31 @@ static_assert(offsetof(Linear1EpilogueArguments<GatedActivation::SwiGLU>, activa
 
 static constexpr char kReduceKernelName[] = "sm89_fp4_fp4_mega_moe_reduce";
 
+class Fp4L1SelectionRuntime final : public LaunchRuntime<Fp4L1SelectionRuntime> {
+public:
+    struct Args {
+        int ranks;
+        LaunchArgs launch_args;
+        layout::MegaMoESignals* signals;
+        layout::SymBuffer<> peers;
+        const uint32_t *even, *odd;
+        uint32_t groups;
+    };
+
+    static std::string generate_impl(const Args& args) {
+        return fmt::format(R"(
+#include <deep_gemm/impls/mega_moe_sync.cuh>
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_fp4_select_l1<{}>);
+}}
+)", args.ranks);
+    }
+
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args a) {
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.signals, a.peers, a.even, a.odd, a.groups));
+    }
+};
+
 template <MegaMoEPhaseKind Stage, int Ranks, GatedActivation Activation = GatedActivation::SwiGLU>
 class GemmRuntime final : public LaunchRuntime<GemmRuntime<Stage, Ranks, Activation>> {
 public:
@@ -72,6 +97,7 @@ public:
         int tokens = 0, topk = 0;
         bool split_sync = false;
         bool register_quant = false;
+        sched::Fp4L1Grid grid = sched::Fp4L1Grid::Single;
     };
 
     static bool configure_register_quant(Args& a) {
@@ -115,8 +141,9 @@ public:
         const auto& info = a.launch_info;
         mega::ReduceConfig reduce;
         if constexpr (!kIsLinear1)
-            reduce = mega::select_reduce_config(
-                a.tokens, info.n, static_cast<int>(a.launch_args.block_dim.x), info.num_sms);
+            reduce = mega::select_fp4_reduce_config(
+                a.tokens, info.n, static_cast<int>(a.launch_args.block_dim.x), info.num_sms,
+                info.warp_pipeline && use_adaptive_rows(a));
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
@@ -125,7 +152,7 @@ public:
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, {}, deep_gemm::sched::Fp4L1Grid::{}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -143,6 +170,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
             a.replica_weights.weights != nullptr, use_adaptive_rows(a),
+            a.grid == sched::Fp4L1Grid::Compact ? "Compact" : a.grid == sched::Fp4L1Grid::Wide ? "Wide" : "Single",
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -244,7 +272,8 @@ static void launch_linear1(
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     uint8_t* l2_acts, uint16_t* l2_acts_sf, int compact_m, int num_topk,
     const sched::MegaMoESchedulerArguments& scheduler, layout::MegaMoESignals* signals,
-    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync) {
+    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync,
+    const layout::MegaMoEBuffer& buffer) {
     auto launch = [&](auto activation_tag) {
         constexpr auto kind = decltype(activation_tag)::value;
         using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks, kind>;
@@ -260,6 +289,32 @@ static void launch_linear1(
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
         args.register_quant = Runtime::configure_register_quant(args);
+        if constexpr (kind == GatedActivation::SiTU) {
+            const auto& info = args.launch_info;
+            if (args.register_quant && info.fast_math && info.has_linear_beta && Runtime::use_adaptive_rows(args)) {
+                const auto compact = compact_fp4_l1(config, expected_m, info.n, info.k,
+                                                    num_experts_per_rank, Ranks, num_topk);
+                if (compact) {
+                    auto local = scheduler;
+                    local.num_copy_blocks = compact->copy_blocks;
+                    auto narrow = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas,
+                        num_experts_per_rank, l2_acts, l2_acts_sf, compact_m, num_topk, local,
+                        signals, activation_params, *compact, fast_math);
+                    narrow.grid = sched::Fp4L1Grid::Compact;
+                    // Compact panels transpose the fused activation in shared memory.
+                    // The ordinary wide panel retains register quantization.
+                    narrow.register_quant = false;
+                    using Selection = Fp4L1SelectionRuntime;
+                    Selection::Args select{Ranks, {dim3(1), dim3(256), 0}, signals, scheduler.sym_buffer,
+                        buffer.staging_counts[0].data<uint32_t>(signals),
+                        buffer.staging_counts[1].data<uint32_t>(signals), static_cast<uint32_t>(num_experts_per_rank)};
+                    const auto selector = compiler->build("mega_moe_fp4_select_l1", Selection::generate(select));
+                    Selection::launch(selector, select);
+                    launch_gemm<Runtime>(narrow, expected_m);
+                    args.grid = sched::Fp4L1Grid::Wide;
+                }
+            }
+        }
         launch_gemm<Runtime>(args, expected_m);
     };
 
@@ -352,7 +407,7 @@ static void sm89_fp4_fp4_mega_moe(
 
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
                               l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
-                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);
+                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync, mega_buffer);
         if (split_sync) {
             launch_gemm<Linear2Runtime>(l2_args, expected_m);
             launch_sync("mega_moe_scatter_sync", num_ranks, signals);

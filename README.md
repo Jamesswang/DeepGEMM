@@ -556,6 +556,29 @@ deep_gemm.mega_moe_pre_dispatch(
 deep_gemm.fp4_fp4_mega_moe(output, l1_weights, l2_weights, buffer)
 ```
 
+On M890, a W4A4 SiTU first projection with fast math and a bounded linear
+branch can capture two row tiles when the estimated expert load is near
+the 128-row boundary. The host checks the existing wide configuration,
+alignment, occupancy budget and expected padding before enabling selection.
+For these calls, one CTA reads the current dispatch count bank on each replay.
+It compares the largest padded owner workloads across ranks and selects
+128 rows only when that reduces padding-inclusive work by more than 10%.
+The inactive grid returns before updating shared state. Extra launch and
+count-read costs remain even when concentrated routing selects 256 rows.
+
+The compact grid uses a four-stage pipeline. When one copy stripe covers K,
+a final 1–32 rows can reuse the preceding 128 rows' weight panel and scales.
+Both copy tickets remain live. Multiple stripes keep independent tiles.
+The compact path stages gate outputs before packing MXFP4. The wide grid
+keeps register quantization. On warp-pipelined second projections,
+the producer prefetches the next panel while finishing the current one
+when K spans more than a pipeline. Short tails drain first and use adaptive
+MMA rows. Producers and scatter warps reverse alternate grid rounds together.
+The scatter layout is unchanged. A full wave of aligned rows can use two
+warps per reduction row. All paths use the same public arguments,
+workspace size and route accumulation order. Split synchronization and
+replica weights keep the existing launch path.
+
 For UltraEP, pass `l1_weights_replicas` and `l2_weights_replicas` together.
 
 See [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.
