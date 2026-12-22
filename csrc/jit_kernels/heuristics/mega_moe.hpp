@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deep_gemm/scheduler/mega_moe_fp4_tiles.cuh>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -79,6 +80,18 @@ static constexpr ReduceConfig select_reduce_config(int tokens, int hidden, int c
         int64_t(tokens) * config.column_splits >= int64_t(num_sms) * (cta_threads / kGroupThreads))
         config.group_threads = kGroupThreads;
     return config;
+}
+
+// On a wide FP4 scatter grid each pair of warps can reduce one token.
+// Require complete BF16 vector strips and at least one wave of such groups.
+static constexpr ReduceConfig select_fp4_reduce_config(
+    int tokens, int hidden, int cta_threads, int num_sms, bool wide_pipeline) {
+    auto result = select_reduce_config(tokens, hidden, cta_threads, num_sms);
+    constexpr int group = 2 * 32;
+    if (wide_pipeline && result.column_splits == 1 && cta_threads % group == 0 &&
+        hidden % (8 * group) == 0 && tokens >= int64_t(num_sms) * (cta_threads / group))
+        result.group_threads = group;
+    return result;
 }
 
 template <class Config>
@@ -194,6 +207,43 @@ static MegaMoEL1Config get_l1_config(
     }
     const int k_tiles_per_flag = aligned_copy_ktpf(k, config.block_k);
     return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
+}
+
+// Only consider a second L1 grid near the first wide-tile boundary.
+// The estimate prunes shapes at launch. Device counts decide on each replay.
+static std::optional<MegaMoEL1Config> compact_fp4_l1(
+    const MegaMoEL1Config& wide, int expected_m, int n, int k, int groups, int ranks, int topk) {
+    using Rows = sched::Fp4L1Rows;
+    constexpr int bm = Rows::kCompact, bn = 256, bk = 64, warp = 64, stages = 4;
+    if (ranks < 2 || wide.num_sms <= 3 || wide.block_m != Rows::kWide || wide.block_n != bn ||
+        wide.block_k != 2 * bk || wide.warp_m != warp || wide.warp_n != warp || wide.num_stages != 3 ||
+        n % bn != 0 || k % 256 != 0 || int64_t(groups) * (n / bn) <= wide.num_sms)
+        return std::nullopt;
+    // expected_expert_rows includes a guard row. Under uniform top-k routing,
+    // estimate how often the compact block would need another ticket.
+    const int mean = expected_m - 1;
+    if (mean < bm || mean >= 2 * bm) return std::nullopt;
+    const double variance = mean * (1.0 - double(topk) / (groups * ranks));
+    if (variance <= 0) return std::nullopt;
+    const double sigma = std::sqrt(2.0 * variance);
+    double tiles = 1;
+    for (int edge = bm; edge < 4 * bm; edge += bm)
+        tiles += 0.5 * std::erfc((edge + 0.5 - mean) / sigma);
+    if (tiles >= 1.8) return std::nullopt;
+
+    const int stripe = aligned_copy_ktpf(k, bk);
+    int bytes = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        stages, bm, bn, warp, warp, bk, n, false, false));
+    if (k <= stripe * bk) {
+        // A and its scales have their own aligned tail pages. B is shared.
+        constexpr auto tail_sf = deep_gemm_fp4_common::get_sf_per_stage_size(Rows::kTail, bk);
+        bytes = ceil_div(bytes, 128) * 128 + stages * (Rows::kTail * bk + tail_sf.first) - tail_sf.second;
+    }
+    const MegaMoEPhaseConfig tile{wide.num_sms, bm, bn, bk, warp, warp, stages, bytes};
+    if (!fused_tile_fits(tile, ranks, groups) ||
+        bytes + sizeof(uint32_t) > deep_gemm_fp4_common::kPpuSmemCapacity / 2)
+        return std::nullopt;
+    return MegaMoEL1Config{tile, select_l1_copy_blocks(expected_m, n, k, groups, tile, stripe), stripe};
 }
 
 static MegaMoEL2Config get_l2_config(
