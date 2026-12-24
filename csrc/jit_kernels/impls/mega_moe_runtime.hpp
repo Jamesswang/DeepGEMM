@@ -142,19 +142,34 @@ public:
         Fp4PreDispatchConfig config;
     };
 
+    // The workspace can be reused across activations. A compact-sized L1
+    // tile can never launch the wide/compact pair, even for SiTU. Reuse
+    // the launch heuristic so wide tiles keep their optional compact grid.
+    static bool fixed_first_panel(const Args& a) {
+        using Rows = sched::Fp4L1Rows;
+        if (Int8 || !Rows::select_in_dispatch(a.num_ranks)) return false;
+        const int groups = a.num_experts / a.num_ranks;
+        const int em = expected_expert_rows(a.num_tokens, a.num_topk, groups,
+                                            a.num_ranks, a.num_max_tokens_per_rank);
+        if (em <= int(Rows::kCompact) || em > int(Rows::kWide)) return false;
+        const auto l1 = get_l1_config(em * groups, 2 * a.intermediate_hidden, a.hidden / 2,
+                                      groups, device_runtime->get_num_sms(), a.num_ranks, em);
+        return l1.block_m == Rows::kCompact;
+    }
+
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #define DG_MEGAMOE_MIRROR_ROWS {}
 #include <deep_gemm/impls/mega_moe_pre_dispatch.cuh>
 using TopkIdx = {};
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, TopkIdx, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, TopkIdx, {}, {}, {}>);
 }}
 )", static_cast<int>(args.config.mirror_rows),
     args.topk_idx.scalar_type() == torch::kInt32 ? "int32_t" : "int64_t", Int8,
     args.hidden, args.num_topk, args.num_max_tokens_per_rank, args.num_ranks, args.num_experts, args.intermediate_hidden,
     args.staging.scales, args.staging.counts, args.staging.tokens, is_bf16x8_aligned(args.hidden_states),
-    args.config.count_group);
+    args.config.count_group, fixed_first_panel(args));
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {

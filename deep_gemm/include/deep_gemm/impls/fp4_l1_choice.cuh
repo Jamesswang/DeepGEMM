@@ -8,7 +8,7 @@ namespace deep_gemm {
 // The last dispatch CTA releases all destination counts before notifying
 // any peer. The staging bank stays live until scatter joins the EP group.
 // Generation two must reset stale copy and scale tags even on empty input.
-template <uint32_t Ranks>
+template <uint32_t Ranks, bool FixedL1 = false>
 __device__ __forceinline__ void select_fp4_grid(layout::MegaMoESignals* signals, layout::SymBuffer<> peers,
                                        const uint32_t* even, const uint32_t* odd, uint32_t groups, uint32_t generation) {
     bool cost_tails = false;
@@ -63,6 +63,12 @@ __device__ __forceinline__ void select_fp4_grid(layout::MegaMoESignals* signals,
             return;
         }
         cost_tails = hints & comm::kSecondBoundary;
+    }
+    // Preserve the arrival protocol and exact empty-grid decision above.
+    // A single grid treats both nonempty scores identically.
+    if constexpr (FixedL1) {
+        if (!threadIdx.x) __stbl(&signals->fp4_compact_l1, 0u);
+        return;
     }
     auto account = [&](sched::Fp4L1Rows& tiles, uint32_t rows) {
         if (!cost_tails) {

@@ -1186,6 +1186,85 @@ def test_mega_moe_smoke_fp4_dispatch_scatter(mega_moe_group, capfd):
         assert any(hits), "no replay exercised wide scatter with tile index reuse"
 
 
+def test_mega_moe_smoke_fixed_fp4_l1(mega_moe_group, capfd):
+    """Run a single-grid launch with real peers and a masked, selector-free reference."""
+    case = replace(next(c for c in CASES if c.name == "smoke_remote_copy"), worlds=(16,))
+    case.require_world()
+    rank, world = dist.get_rank(), dist.get_world_size()
+    groups = case.experts // world
+    first = 128 * groups // case.topk
+    case = replace(case, capacity=4 * first)
+    rng = torch.Generator(device="cuda").manual_seed(617 + rank)
+    x = torch.randn(case.capacity, case.hidden, dtype=torch.bfloat16, device="cuda", generator=rng) * .5
+    w1 = _make_weights(groups, 2 * case.intermediate, case.hidden, .5, rng)
+    w2 = _make_weights(groups, case.hidden, case.intermediate, .125, rng)
+    l1, l2, _ = _transform_weights(w1, w2, case.activation)
+    weights = torch.rand(case.capacity, case.topk, device="cuda", generator=rng).softmax(-1)
+    balanced = _make_routes(case, case.capacity, rng)
+    ids, y = balanced.clone(), torch.empty_like(x)
+    buf = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, case.topk,
+                               case.hidden, case.intermediate)
+
+    def run(count):
+        _pre_dispatch(x[:count], ids[:count], weights[:count], buf)
+        deep_gemm.fp4_fp4_mega_moe(y[:count], l1, l2, buf)
+        return y[:count]
+
+    graph = None
+    checks = []
+    try:
+        # Force both pre-dispatch variants through compile-only before capture.
+        mixed = (0, first - 1, first, first + 1, 2 * first)[rank % 5]
+        _compile_kernels(lambda: run(case.capacity), lambda: run(mixed))
+        capfd.readouterr()
+        with patch.dict(os.environ, show_log="1"):
+            _compile_kernels(lambda: run(first))
+        log = capfd.readouterr().out
+        ids[first:] = -1
+        graph, result = _capture_pipeline(lambda: run(first))
+        # The fixed selector must still participate in the peer release protocol.
+        choice = buf.buffer[32:36].view(torch.int32)
+
+        def set_routes(step):
+            ids[:first].copy_(balanced[:first])
+            if step == "hot":
+                ids[:first] = torch.arange(case.topk, device="cuda")
+            if step == "empty":
+                ids.fill_(-1)
+
+        # Alternate staging banks without an intervening eager reference.
+        for step in ("balanced", "hot", "empty", "restore"):
+            set_routes(step)
+            y.fill_(float("nan"))
+            graph.replay()
+            checks.append((step, result.clone(), choice.clone()))
+        refs = []
+        for step, _, _ in checks:
+            set_routes(step)
+            refs.append(run(case.capacity)[:first].clone())
+        # Some ranks skip the selector entirely, some score the second boundary.
+        ids.copy_(balanced)
+        ids[mixed:] = -1
+        actual = run(mixed).clone()
+        reference = run(case.capacity)[:mixed].clone()
+    finally:
+        torch.cuda.synchronize()
+        del graph
+        buf.destroy()
+
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    tile = re.search(r"\[mega_moe_copy\] ctas:\d+ bm:(\d+)", log)
+    assert tile, log
+    for (step, out, selected), ref in zip(checks, refs):
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        if step == "empty":
+            assert not out.count_nonzero().item()
+        elif step == "balanced" and tile[1] == "128":
+            # Ordinary scoring prefers compact for exactly 128 rows per
+            # expert. A single grid bypasses the score and publishes zero.
+            assert selected.item() == 0
+
+
 @pytest.mark.parametrize("hidden", [3072, 4608], ids=["one_stripe", "multiple_stripes"])
 def test_mega_moe_smoke_routed_fp4_l1(mega_moe_group, hidden):
     """Replay compact, paired, wide and empty routes against the ordinary full pipeline."""
