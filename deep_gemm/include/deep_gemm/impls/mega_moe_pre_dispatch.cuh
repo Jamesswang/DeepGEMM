@@ -109,7 +109,7 @@ __device__ __forceinline__ void broadcast_token_scales(
 template <bool Int8, int Hidden, int TopK, uint32_t SourceCapacity,
           uint32_t NumRanks, uint32_t NumExperts, int Intermediate,
           int64_t StagingScales, int64_t StagingCounts, int64_t StagingTokens, typename TopkIdx, bool kInputAligned,
-          uint32_t CountGroup = 1>
+          uint32_t CountGroup = 1, bool FixedL1 = false>
 __global__ void mega_moe_pre_dispatch(
     const __ppu_bfloat16* __restrict__ input,    // [num_tokens, Hidden]
     const TopkIdx* __restrict__ topk_ids,       // [num_tokens, topk]
@@ -465,7 +465,7 @@ __global__ void mega_moe_pre_dispatch(
         constexpr auto panel = sched::Fp4L1Rows::kCompact;
         if (retired && mean >= panel && mean < 3 * panel) {
             __syncthreads();
-            select_fp4_grid<NumRanks>(base, sym_buffer,
+            select_fp4_grid<NumRanks, FixedL1>(base, sym_buffer,
                 buffers.staging_counts[0].template data<uint32_t>(base),
                 buffers.staging_counts[1].template data<uint32_t>(base), kNumLocalExperts, generation);
         }
