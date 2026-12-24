@@ -29,8 +29,15 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     constexpr uint32_t kHidden = TileScheduler::SHAPE_K * 2;
     constexpr uint32_t kSfaPartitions =
         FusedSfaPartitionLayout::kNumPartitions;
-    constexpr uint32_t kReshapeWork =
-        kNumLocalExperts * kSfaPartitions;
+    // Skewed experts still take the chunked path below. On small tiles
+    // let one CTA write all scale vectors and publish all partitions.
+#if DG_MEGAMOE_COMPACT_METADATA
+    constexpr bool kWholeK = true;
+#else
+    constexpr bool kWholeK = false;
+#endif
+    constexpr uint32_t kTasks = kWholeK ? 1 : kSfaPartitions;
+    constexpr uint32_t kReshapeWork = kNumLocalExperts * kTasks;
     const layout::MegaMoEBuffer buffers(
         kNumRanks, kNumTotalExperts, kSourceCapacity, TileScheduler::kNumTopK,
         kHidden, TileScheduler::SHAPE_N / 2, sched.staging);
@@ -83,19 +90,21 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
             } else {
                 for (uint32_t work = blockIdx.x - TileScheduler::kNumCopyBlocks;
                      work < kReshapeWork; work += work_stride) {
-                    const uint32_t expert_local = work / kSfaPartitions;
+                    const uint32_t expert_local = work / kTasks;
                     if (threadIdx.x == 0)
                         smem[kNumRanks] = __ldbl(sched.expert_base + expert_local);
-                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kSourceCapacity, kHidden, NumThreads>(
+                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kSourceCapacity, kHidden, NumThreads, kWholeK>(
                         buffers.staging_scales[parity].data<uint16_t>(signals),
                         buffers.staging_tokens[parity].data<uint32_t>(signals), sched.expert_rank_prefix,
-                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info);
+                        expert_local, work % kTasks, sched.local_sfa_buf, smem, sched.src_info);
 
                     __ppu_threadfence_uncache();
                     __syncthreads();
                     if (threadIdx.x == 0) {
-                        __stbl(const_cast<uint32_t*>(
-                            ready + 1 + work), generation);
+                        constexpr auto parts = kSfaPartitions / kTasks;
+                        #pragma unroll
+                        for (uint32_t part = 0; part < parts; ++part)
+                            __stbl(const_cast<uint32_t*>(ready + 1 + work * parts + part), generation);
                     }
                 }
             }
