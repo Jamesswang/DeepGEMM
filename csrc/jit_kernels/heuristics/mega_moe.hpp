@@ -55,10 +55,12 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    bool compact_metadata = false;
 };
 
 struct MegaMoEL2Config : MegaMoEPhaseConfig {
     bool indexed_scatter = false;
+    bool reduce_whole_row = false;
 };
 
 struct MegaMoEConfig {
@@ -120,7 +122,9 @@ static constexpr ReduceConfig select_reduce_config(int tokens, int hidden, int c
 // On a wide FP4 scatter grid each pair of warps can reduce one token.
 // Require complete BF16 vector strips and at least one wave of such groups.
 static constexpr ReduceConfig select_fp4_reduce_config(
-    int tokens, int hidden, int cta_threads, int num_sms, bool wide_pipeline) {
+    int tokens, int hidden, int cta_threads, int num_sms, bool wide_pipeline, bool reduce_whole_row = false) {
+    if (reduce_whole_row && cta_threads == 128)
+        return {1, 128};
     auto result = select_reduce_config(tokens, hidden, cta_threads, num_sms);
     constexpr int group = 2 * 32;
     if (wide_pipeline && result.column_splits == 1 && cta_threads % group == 0 &&
@@ -360,6 +364,32 @@ static MegaMoEConfig get_mega_moe_config(
             down = wide;
     }
     return config;
+}
+
+// Measured EP8 profile, not a restriction of the scale layout.
+// At H=2048 each row has four 16-byte vectors of FP4 scales. With four
+// warps per 32 rows the whole K stripe fits in one pass.
+static void tune_local_fp4_metadata(MegaMoEConfig& cfg, int ranks, int groups, int tokens,
+                                    int expected_m, int hidden) {
+    auto& [up, down] = cfg;
+    // Indexed scatter already excludes split sync, replicas and partial grids.
+    if (ranks != 8 || hidden != 2048 || !down.indexed_scatter ||
+        tokens < up.num_sms || up.copy_blocks != groups || expected_m > up.block_m)
+        return;
+
+    const bool up_tile = up.block_n == 256 && up.block_k == 64 && up.warp_m == 32 &&
+                         up.warp_n == 64 && up.num_stages == 3 &&
+                         hidden / 2 == up.k_tiles_per_flag * up.block_k;
+    const bool down_tile = down.block_n == 256 && down.warp_n == 64;
+    if (!up_tile || !down_tile)
+        return;
+
+    up.compact_metadata = true;
+    // BM32 keeps one copy CTA per expert. BM64 covers two 32-row groups.
+    up.copy_blocks = ceil_div(groups, up.block_m / 32);
+    // A 128-thread scatter CTA has enough rows for a full wave without
+    // splitting columns. Larger CTAs retain the regular reduction heuristic.
+    down.reduce_whole_row = down.block_m == down.warp_m;
 }
 
 // Split-copy uses eight vector-CU warps independently of the MMA tile width.

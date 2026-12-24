@@ -97,6 +97,8 @@ public:
         int tokens = 0, topk = 0;
         bool split_sync = false;
         bool register_quant = false;
+        bool compact_metadata = false;
+        bool reduce_whole_row = false;
         bool mirror_rows = false;
         bool indexed_scatter = false;
         sched::Fp4L1Grid grid = sched::Fp4L1Grid::Single;
@@ -145,12 +147,13 @@ public:
         if constexpr (!kIsLinear1)
             reduce = mega::select_fp4_reduce_config(
                 a.tokens, info.n, static_cast<int>(a.launch_args.block_dim.x), info.num_sms,
-                info.warp_pipeline && use_adaptive_rows(a));
+                info.warp_pipeline && use_adaptive_rows(a), a.reduce_whole_row);
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
         return fmt::format(R"(
 #define DG_MEGAMOE_MIRROR_ROWS {}
+#define DG_MEGAMOE_COMPACT_METADATA {}
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_L1_REGISTER_QUANT {}
@@ -165,6 +168,7 @@ static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}>);
 }}
 )", static_cast<int>(a.mirror_rows),
+            static_cast<int>(kIsLinear1 && a.compact_metadata),
             static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync), static_cast<int>(a.register_quant),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
@@ -303,6 +307,7 @@ static void launch_linear1(
         args.mirror_rows = mirror_rows;
         args.split_sync = split_sync;
         args.register_quant = Runtime::configure_register_quant(args);
+        args.compact_metadata = config.compact_metadata;
         if constexpr (kind == GatedActivation::SiTU) {
             const auto& info = args.launch_info;
             if (args.register_quant && info.fast_math && info.has_linear_beta && Runtime::use_adaptive_rows(args)) {
@@ -392,9 +397,11 @@ static void sm89_fp4_fp4_mega_moe(
     float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math, bool mirror_rows) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
-    const auto config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+    auto config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
         hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
         split_sync, l1_replicas.weights || l2_replicas.weights);
+    if (!mirror_rows)
+        tune_local_fp4_metadata(config, num_ranks, num_experts_per_rank, num_tokens, expected_m, hidden);
     const auto& l1_config = config.l1;
     const auto& l2_config = config.l2;
 
@@ -423,6 +430,7 @@ static void sm89_fp4_fp4_mega_moe(
         l2_args.tokens = num_tokens;
         l2_args.topk = num_topk;
         l2_args.split_sync = split_sync;
+        l2_args.reduce_whole_row = l2_config.reduce_whole_row;
 
         if (l2_config.indexed_scatter) {
             // The epilogue still uses the original per-expert row counts.

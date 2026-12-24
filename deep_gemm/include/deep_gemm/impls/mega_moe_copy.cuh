@@ -13,6 +13,10 @@ namespace deep_gemm::mega_moe_common {
 template <uint32_t BlockM, uint32_t NumRanks>
 struct alignas(16) CopyRankMetadataShared {
     uint32_t rank_prefix[NumRanks];
+#if DG_MEGAMOE_COMPACT_METADATA
+    // A second prefix avoids overwriting values still used for row lookup.
+    uint32_t full_prefix[NumRanks];
+#endif
     // Cache source row addresses for all K-stripes; destination rows are contiguous.
     uint64_t row_addr[BlockM];
 };
@@ -31,21 +35,29 @@ __device__ __forceinline__ void build_copy_row_map(
 
     // Load all rank prefixes, then distribute real rows across the CTA.
     uint32_t block_begin = m_block_in_expert * BlockM;
+#if DG_MEGAMOE_COMPACT_METADATA
+    auto& prefix = metadata.full_prefix;
+#else
+    auto& prefix = metadata.rank_prefix;
+#endif
     if (threadIdx.x < NumRanks) {
-        metadata.rank_prefix[threadIdx.x] = __ldg(
-            sched.expert_rank_prefix + expert_local * NumRanks + threadIdx.x);
+        const auto end = __ldg(sched.expert_rank_prefix + expert_local * NumRanks + threadIdx.x);
+        prefix[threadIdx.x] = end;
+#if DG_MEGAMOE_COMPACT_METADATA
+        metadata.rank_prefix[threadIdx.x] = min(end > block_begin ? end - block_begin : 0u, BlockM);
+#endif
     }
     __syncthreads();
-    uint32_t total = metadata.rank_prefix[NumRanks - 1];
+    uint32_t total = prefix[NumRanks - 1];
     for (uint32_t row = threadIdx.x; row < BlockM && block_begin + row < total;
          row += blockDim.x) {
         uint32_t query = block_begin + row;
         uint32_t owner = 0;
         for (uint32_t step = NumRanks / 2; step; step /= 2) {
             uint32_t candidate = owner + step;
-            if (query >= metadata.rank_prefix[candidate - 1]) owner = candidate;
+            if (query >= prefix[candidate - 1]) owner = candidate;
         }
-        uint32_t begin = owner ? metadata.rank_prefix[owner - 1] : 0;
+        uint32_t begin = owner ? prefix[owner - 1] : 0;
         const uint64_t source_index = (uint64_t(expert_local) * NumRanks + owner) * SourceCapacity +
             (query - begin);
         const uint32_t source_token = __ldbl(token_topk + source_index) / TopK;
@@ -62,6 +74,7 @@ __device__ __forceinline__ void build_copy_row_map(
         metadata.row_addr[row] = reinterpret_cast<uint64_t>(source) +
             static_cast<uint64_t>(source_token) * RowBytes;
     }
+#if !DG_MEGAMOE_COMPACT_METADATA
     // Finish row lookup before replacing the global prefixes.
     __syncthreads();
     if (threadIdx.x < NumRanks) {
@@ -69,6 +82,7 @@ __device__ __forceinline__ void build_copy_row_map(
         metadata.rank_prefix[threadIdx.x] =
             min(end > block_begin ? end - block_begin : 0u, BlockM);
     }
+#endif
     __syncthreads();
 }
 
